@@ -1,10 +1,9 @@
 # dashboard.py
 # Dashboard do Sistema de Controle de Condicionantes
-# Versao 3.5 - Correcoes completas
+# Versao 4.0 - Com banco de dados Supabase (COMPLETO)
 
 import os
 import re
-import json
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -14,13 +13,21 @@ from docx import Document
 import streamlit as st
 import plotly.graph_objects as go
 import pandas as pd
+from supabase import create_client, Client
 
 
 # ============================================
-# CONFIGURACOES
+# CONFIGURACAO DO SUPABASE
 # ============================================
-ARQUIVO_DADOS = "dados_condicionantes.json"
-ARQUIVO_CONFIG = "config_notificacoes.json"
+@st.cache_resource
+def get_supabase_client():
+    url = st.secrets["supabase"]["url"]
+    key = st.secrets["supabase"]["key"]
+    return create_client(url, key)
+
+
+def get_supabase():
+    return get_supabase_client()
 
 
 # ============================================
@@ -497,151 +504,184 @@ def processar_documento_upload(arquivo_upload):
 
 
 # ============================================
-# FUNCOES DE ARMAZENAMENTO (ETAPA 3)
+# FUNCOES DE BANCO DE DADOS - SUPABASE
 # ============================================
-def carregar_dados():
-    if os.path.exists(ARQUIVO_DADOS):
-        try:
-            with open(ARQUIVO_DADOS, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except:
-            return {"empreendimentos": []}
-    return {"empreendimentos": []}
-
-
-def salvar_dados(dados):
-    try:
-        with open(ARQUIVO_DADOS, 'w', encoding='utf-8') as f:
-            json.dump(dados, f, ensure_ascii=False, indent=2)
-        return True
-    except:
-        return False
-
-
-def carregar_config():
-    if os.path.exists(ARQUIVO_CONFIG):
-        try:
-            with open(ARQUIVO_CONFIG, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except:
-            pass
-    return {
-        "email_ativo": False,
-        "envio_automatico": True,
-        "intervalo_dias": 3,
-        "email_remetente": "",
-        "email_senha": "",
-        "email_destinatario": "",
-        "smtp_servidor": "smtp.gmail.com",
-        "smtp_porta": 587,
-        "alertas": {
-            "dias_30": True,
-            "dias_15": True,
-            "dias_7": True,
-            "dias_1": True,
-            "vencidas": True
-        },
-        "ultimo_envio": None,
-        "ultimo_envio_automatico": None,
-        "historico_notificacoes": []
-    }
-
-
-def salvar_config(config):
-    try:
-        with open(ARQUIVO_CONFIG, 'w', encoding='utf-8') as f:
-            json.dump(config, f, ensure_ascii=False, indent=2)
-        return True
-    except:
-        return False
-
-
 def gerar_id():
     return datetime.now().strftime("%Y%m%d%H%M%S%f")
 
 
-def adicionar_empreendimento(empreendimento):
-    dados = carregar_dados()
-    dados["empreendimentos"].append(empreendimento)
-    return salvar_dados(dados)
+def carregar_empreendimentos():
+    """Carrega todos os empreendimentos do banco."""
+    try:
+        supabase = get_supabase()
+        response = supabase.table("empreendimentos").select("*").execute()
+        return response.data if response.data else []
+    except Exception as e:
+        st.error(f"Erro ao carregar empreendimentos: {e}")
+        return []
+
+
+def carregar_condicionantes(empreendimento_id=None):
+    """Carrega condicionantes, opcionalmente filtradas por empreendimento."""
+    try:
+        supabase = get_supabase()
+        if empreendimento_id:
+            response = supabase.table("condicionantes").select("*").eq("empreendimento_id", empreendimento_id).execute()
+        else:
+            response = supabase.table("condicionantes").select("*").execute()
+        return response.data if response.data else []
+    except Exception as e:
+        st.error(f"Erro ao carregar condicionantes: {e}")
+        return []
+
+
+def adicionar_empreendimento(nome, arquivo_origem):
+    """Adiciona um novo empreendimento."""
+    try:
+        supabase = get_supabase()
+        emp_id = gerar_id()
+        data = {
+            "id": emp_id,
+            "nome": nome,
+            "arquivo_origem": arquivo_origem,
+            "data_cadastro": datetime.now().strftime("%d/%m/%Y %H:%M")
+        }
+        supabase.table("empreendimentos").insert(data).execute()
+        return emp_id
+    except Exception as e:
+        st.error(f"Erro ao adicionar empreendimento: {e}")
+        return None
+
+
+def atualizar_empreendimento(emp_id, dados):
+    """Atualiza um empreendimento existente."""
+    try:
+        supabase = get_supabase()
+        supabase.table("empreendimentos").update(dados).eq("id", emp_id).execute()
+        return True
+    except Exception as e:
+        st.error(f"Erro ao atualizar empreendimento: {e}")
+        return False
 
 
 def deletar_empreendimento(emp_id):
-    dados = carregar_dados()
-    dados["empreendimentos"] = [emp for emp in dados["empreendimentos"] if emp["id"] != emp_id]
-    return salvar_dados(dados)
+    """Deleta um empreendimento e suas condicionantes."""
+    try:
+        supabase = get_supabase()
+        # Primeiro deleta as condicionantes
+        supabase.table("condicionantes").delete().eq("empreendimento_id", emp_id).execute()
+        # Depois deleta o empreendimento
+        supabase.table("empreendimentos").delete().eq("id", emp_id).execute()
+        return True
+    except Exception as e:
+        st.error(f"Erro ao deletar empreendimento: {e}")
+        return False
 
 
-def deletar_condicionante(emp_id, cond_id):
-    dados = carregar_dados()
-    for emp in dados["empreendimentos"]:
-        if emp["id"] == emp_id:
-            emp["condicionantes"] = [c for c in emp["condicionantes"] if c["id"] != cond_id]
-            return salvar_dados(dados)
-    return False
+def adicionar_condicionante(empreendimento_id, numero, descricao, data_vencimento=None):
+    """Adiciona uma nova condicionante."""
+    try:
+        supabase = get_supabase()
+        cond_id = gerar_id()
+        data = {
+            "id": cond_id,
+            "empreendimento_id": empreendimento_id,
+            "numero": numero,
+            "descricao": descricao,
+            "data_vencimento": data_vencimento,
+            "status": "pendente",
+            "data_cadastro": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            "data_conclusao": None
+        }
+        supabase.table("condicionantes").insert(data).execute()
+        return cond_id
+    except Exception as e:
+        st.error(f"Erro ao adicionar condicionante: {e}")
+        return None
 
 
-def atualizar_condicionante(emp_id, cond_id, cond_atualizada):
-    dados = carregar_dados()
-    for emp in dados["empreendimentos"]:
-        if emp["id"] == emp_id:
-            for i, cond in enumerate(emp["condicionantes"]):
-                if cond["id"] == cond_id:
-                    emp["condicionantes"][i] = cond_atualizada
-                    return salvar_dados(dados)
-    return False
+def atualizar_condicionante(cond_id, dados):
+    """Atualiza uma condicionante existente."""
+    try:
+        supabase = get_supabase()
+        supabase.table("condicionantes").update(dados).eq("id", cond_id).execute()
+        return True
+    except Exception as e:
+        st.error(f"Erro ao atualizar condicionante: {e}")
+        return False
 
 
-def marcar_condicionante_completa(emp_id, cond_id):
-    dados = carregar_dados()
-    for emp in dados["empreendimentos"]:
-        if emp["id"] == emp_id:
-            for cond in emp["condicionantes"]:
-                if cond["id"] == cond_id:
-                    cond["status"] = "completada"
-                    cond["data_conclusao"] = datetime.now().strftime("%d/%m/%Y %H:%M")
-                    return salvar_dados(dados)
-    return False
+def deletar_condicionante(cond_id):
+    """Deleta uma condicionante."""
+    try:
+        supabase = get_supabase()
+        supabase.table("condicionantes").delete().eq("id", cond_id).execute()
+        return True
+    except Exception as e:
+        st.error(f"Erro ao deletar condicionante: {e}")
+        return False
 
 
-def desmarcar_condicionante_completa(emp_id, cond_id):
-    dados = carregar_dados()
-    for emp in dados["empreendimentos"]:
-        if emp["id"] == emp_id:
-            for cond in emp["condicionantes"]:
-                if cond["id"] == cond_id:
-                    cond["status"] = "pendente"
-                    cond["data_conclusao"] = None
-                    return salvar_dados(dados)
-    return False
+def marcar_condicionante_completa(cond_id):
+    """Marca uma condicionante como completada."""
+    try:
+        supabase = get_supabase()
+        supabase.table("condicionantes").update({
+            "status": "completada",
+            "data_conclusao": datetime.now().strftime("%d/%m/%Y %H:%M")
+        }).eq("id", cond_id).execute()
+        return True
+    except Exception as e:
+        st.error(f"Erro ao marcar condicionante: {e}")
+        return False
+
+
+def desmarcar_condicionante_completa(cond_id):
+    """Desmarca uma condicionante como completada."""
+    try:
+        supabase = get_supabase()
+        supabase.table("condicionantes").update({
+            "status": "pendente",
+            "data_conclusao": None
+        }).eq("id", cond_id).execute()
+        return True
+    except Exception as e:
+        st.error(f"Erro ao desmarcar condicionante: {e}")
+        return False
 
 
 def obter_todas_condicionantes():
-    dados = carregar_dados()
+    """Retorna todas as condicionantes com informacoes do empreendimento."""
+    empreendimentos = carregar_empreendimentos()
+    condicionantes = carregar_condicionantes()
     hoje = datetime.now()
+    
+    # Criar dicionario de empreendimentos
+    emp_dict = {e["id"]: e["nome"] for e in empreendimentos}
+    
     todas_condicionantes = []
     
-    for emp in dados["empreendimentos"]:
-        for cond in emp["condicionantes"]:
-            dias_restantes = None
-            if cond.get("data_vencimento"):
-                try:
-                    data_venc = datetime.strptime(cond["data_vencimento"], "%d/%m/%Y")
-                    dias_restantes = (data_venc - hoje).days
-                except:
-                    pass
-            
-            todas_condicionantes.append({
-                "empreendimento": emp["nome"],
-                "emp_id": emp["id"],
-                "cond_id": cond["id"],
-                "numero": cond["numero"],
-                "descricao": cond["descricao"],
-                "data_vencimento": cond.get("data_vencimento", ""),
-                "dias_restantes": dias_restantes,
-                "status": cond.get("status", "pendente"),
-                "data_conclusao": cond.get("data_conclusao", None)
-            })
+    for cond in condicionantes:
+        dias_restantes = None
+        if cond.get("data_vencimento"):
+            try:
+                data_venc = datetime.strptime(cond["data_vencimento"], "%d/%m/%Y")
+                dias_restantes = (data_venc - hoje).days
+            except:
+                pass
+        
+        todas_condicionantes.append({
+            "empreendimento": emp_dict.get(cond["empreendimento_id"], "Desconhecido"),
+            "emp_id": cond["empreendimento_id"],
+            "cond_id": cond["id"],
+            "numero": cond["numero"],
+            "descricao": cond["descricao"],
+            "data_vencimento": cond.get("data_vencimento", ""),
+            "dias_restantes": dias_restantes,
+            "status": cond.get("status", "pendente"),
+            "data_conclusao": cond.get("data_conclusao", None),
+            "data_cadastro": cond.get("data_cadastro", "")
+        })
     
     return todas_condicionantes
 
@@ -668,6 +708,7 @@ def obter_condicionantes_completadas_recentes(dias=3):
 
 
 def obter_estatisticas():
+    """Calcula estatisticas das condicionantes."""
     condicionantes = obter_todas_condicionantes()
     
     total = len(condicionantes)
@@ -691,11 +732,83 @@ def obter_estatisticas():
 
 
 # ============================================
+# FUNCOES DE CONFIGURACAO - SUPABASE
+# ============================================
+def carregar_config():
+    """Carrega configuracoes do banco."""
+    try:
+        supabase = get_supabase()
+        response = supabase.table("configuracoes").select("*").eq("id", 1).execute()
+        if response.data:
+            return response.data[0]
+    except:
+        pass
+    
+    # Retorna config padrao se nao encontrar
+    return {
+        "id": 1,
+        "email_ativo": False,
+        "envio_automatico": True,
+        "intervalo_dias": 3,
+        "email_remetente": "",
+        "email_senha": "",
+        "email_destinatario": "",
+        "smtp_servidor": "smtp.gmail.com",
+        "smtp_porta": 587,
+        "alerta_vencidas": True,
+        "alerta_dias_1": True,
+        "alerta_dias_7": True,
+        "alerta_dias_15": True,
+        "alerta_dias_30": True,
+        "ultimo_envio": None,
+        "ultimo_envio_automatico": None
+    }
+
+
+def salvar_config(config_update):
+    """Salva configuracoes no banco."""
+    try:
+        supabase = get_supabase()
+        supabase.table("configuracoes").update(config_update).eq("id", 1).execute()
+        return True
+    except Exception as e:
+        st.error(f"Erro ao salvar config: {e}")
+        return False
+
+
+def adicionar_historico_notificacao(total_notificacoes, completadas_recentes, tipo, status):
+    """Adiciona registro ao historico de notificacoes."""
+    try:
+        supabase = get_supabase()
+        data = {
+            "data": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            "total_notificacoes": total_notificacoes,
+            "completadas_recentes": completadas_recentes,
+            "tipo": tipo,
+            "status": status
+        }
+        supabase.table("historico_notificacoes").insert(data).execute()
+        return True
+    except Exception as e:
+        st.error(f"Erro ao adicionar historico: {e}")
+        return False
+
+
+def carregar_historico_notificacoes(limite=10):
+    """Carrega historico de notificacoes."""
+    try:
+        supabase = get_supabase()
+        response = supabase.table("historico_notificacoes").select("*").order("id", desc=True).limit(limite).execute()
+        return response.data if response.data else []
+    except:
+        return []
+
+
+# ============================================
 # FUNCOES DE NOTIFICACAO (ETAPA 7)
 # ============================================
 def obter_condicionantes_para_notificar():
     config = carregar_config()
-    alertas = config.get("alertas", {})
     condicionantes = obter_todas_condicionantes()
     
     notificacoes = {
@@ -714,19 +827,19 @@ def obter_condicionantes_para_notificar():
         if dias is None:
             continue
         
-        if dias < 0 and alertas.get("vencidas", True):
+        if dias < 0 and config.get("alerta_vencidas", True):
             notificacoes["vencidas"].append(cond)
         elif dias == 0 or dias == 1:
-            if alertas.get("dias_1", True):
+            if config.get("alerta_dias_1", True):
                 notificacoes["dias_1"].append(cond)
         elif 2 <= dias <= 7:
-            if alertas.get("dias_7", True):
+            if config.get("alerta_dias_7", True):
                 notificacoes["dias_7"].append(cond)
         elif 8 <= dias <= 15:
-            if alertas.get("dias_15", True):
+            if config.get("alerta_dias_15", True):
                 notificacoes["dias_15"].append(cond)
         elif 16 <= dias <= 30:
-            if alertas.get("dias_30", True):
+            if config.get("alerta_dias_30", True):
                 notificacoes["dias_30"].append(cond)
     
     for key in notificacoes:
@@ -969,20 +1082,16 @@ def enviar_email_relatorio(config, tipo_envio="manual"):
             server.login(config['email_remetente'], config['email_senha'])
             server.send_message(msg)
         
-        config['ultimo_envio'] = datetime.now().strftime("%d/%m/%Y %H:%M")
+        # Atualiza configuracao
+        update_data = {"ultimo_envio": datetime.now().strftime("%d/%m/%Y %H:%M")}
         
         if tipo_envio == "automatico":
-            config['ultimo_envio_automatico'] = datetime.now().strftime("%d/%m/%Y %H:%M")
+            update_data["ultimo_envio_automatico"] = datetime.now().strftime("%d/%m/%Y %H:%M")
         
-        config['historico_notificacoes'].append({
-            "data": datetime.now().strftime("%d/%m/%Y %H:%M"),
-            "total_notificacoes": total_notificacoes,
-            "completadas_recentes": len(completadas),
-            "tipo": tipo_envio,
-            "status": "sucesso"
-        })
-        config['historico_notificacoes'] = config['historico_notificacoes'][-50:]
-        salvar_config(config)
+        salvar_config(update_data)
+        
+        # Adiciona ao historico
+        adicionar_historico_notificacao(total_notificacoes, len(completadas), tipo_envio, "sucesso")
         
         return True, f"Email enviado com sucesso! {total_notificacoes} pendentes, {len(completadas)} completadas."
     
@@ -1160,14 +1269,17 @@ def criar_grafico_pizza_status(condicionantes):
     return fig
 
 
-def criar_grafico_barras_empreendimentos(dados):
-    if not dados["empreendimentos"]:
+def criar_grafico_barras_empreendimentos():
+    empreendimentos = carregar_empreendimentos()
+    
+    if not empreendimentos:
         return None
     
     emp_data = []
-    for emp in dados["empreendimentos"]:
-        total = len(emp["condicionantes"])
-        completadas = sum(1 for c in emp["condicionantes"] if c.get("status") == "completada")
+    for emp in empreendimentos:
+        conds = carregar_condicionantes(emp["id"])
+        total = len(conds)
+        completadas = sum(1 for c in conds if c.get("status") == "completada")
         pendentes = total - completadas
         emp_data.append({
             "Empreendimento": emp["nome"][:20] + "..." if len(emp["nome"]) > 20 else emp["nome"],
@@ -1297,7 +1409,7 @@ def pagina_inicio():
     
     mostrar_notificacoes_pagina()
     
-    dados = carregar_dados()
+    empreendimentos = carregar_empreendimentos()
     condicionantes = obter_todas_condicionantes()
     stats = obter_estatisticas()
     
@@ -1305,7 +1417,7 @@ def pagina_inicio():
     col1, col2, col3, col4, col5, col6 = st.columns(6)
     
     with col1:
-        criar_card_kpi("Empreendimentos", len(dados["empreendimentos"]), "#1f4e79", "🏢")
+        criar_card_kpi("Empreendimentos", len(empreendimentos), "#1f4e79", "🏢")
     with col2:
         criar_card_kpi("Total", stats["total"], "#2e75b6", "📋")
     with col3:
@@ -1330,7 +1442,7 @@ def pagina_inicio():
             st.info("Nenhuma condicionante cadastrada.")
     
     with col_graf2:
-        fig_barras = criar_grafico_barras_empreendimentos(dados)
+        fig_barras = criar_grafico_barras_empreendimentos()
         if fig_barras:
             st.plotly_chart(fig_barras, use_container_width=True)
         else:
@@ -1429,7 +1541,7 @@ def pagina_inicio():
                 """, unsafe_allow_html=True)
                 
                 if st.button(f"✅ Marcar como Completa", key=f"complete_{cond['cond_id']}"):
-                    if marcar_condicionante_completa(cond['emp_id'], cond['cond_id']):
+                    if marcar_condicionante_completa(cond['cond_id']):
                         st.success("Condicionante marcada como completa!")
                         st.rerun()
                 
@@ -1456,7 +1568,7 @@ def pagina_inicio():
                 """, unsafe_allow_html=True)
                 
                 if st.button(f"↩️ Desfazer", key=f"uncomplete_{cond['cond_id']}"):
-                    if desmarcar_condicionante_completa(cond['emp_id'], cond['cond_id']):
+                    if desmarcar_condicionante_completa(cond['cond_id']):
                         st.warning("Condicionante voltou para pendentes.")
                         st.rerun()
                 
@@ -1491,7 +1603,11 @@ def pagina_novo_cadastro():
             st.markdown("---")
             st.markdown("### 3. Condicionantes Encontradas")
             
-            condicionantes = resultado.get("condicionantes", [])
+            # Inicializa session state para condicionantes
+            if "condicionantes_temp" not in st.session_state:
+                st.session_state.condicionantes_temp = resultado.get("condicionantes", [])
+            
+            condicionantes = st.session_state.condicionantes_temp
             
             if condicionantes:
                 st.info(f"{len(condicionantes)} condicionante(s) encontrada(s)")
@@ -1517,7 +1633,7 @@ def pagina_novo_cadastro():
             
             if st.button("Adicionar Condicionante"):
                 if numero_manual and descricao_manual:
-                    condicionantes.append({
+                    st.session_state.condicionantes_temp.append({
                         "numero": numero_manual,
                         "descricao": descricao_manual,
                         "data_vencimento": data_manual.strftime("%d/%m/%Y") if data_manual else None,
@@ -1532,27 +1648,23 @@ def pagina_novo_cadastro():
             
             if st.button("SALVAR EMPREENDIMENTO", type="primary"):
                 if nome_empreendimento:
-                    condicionantes_salvar = []
-                    for cond in condicionantes:
-                        condicionantes_salvar.append({
-                            "id": gerar_id(),
-                            "numero": cond["numero"],
-                            "descricao": cond["descricao"],
-                            "data_vencimento": cond.get("data_vencimento"),
-                            "status": "pendente",
-                            "data_cadastro": datetime.now().strftime("%d/%m/%Y %H:%M"),
-                            "data_conclusao": None
-                        })
+                    # Adiciona empreendimento
+                    emp_id = adicionar_empreendimento(nome_empreendimento, arquivo.name)
                     
-                    empreendimento = {
-                        "id": gerar_id(),
-                        "nome": nome_empreendimento,
-                        "arquivo_origem": arquivo.name,
-                        "data_cadastro": datetime.now().strftime("%d/%m/%Y %H:%M"),
-                        "condicionantes": condicionantes_salvar
-                    }
-                    
-                    if adicionar_empreendimento(empreendimento):
+                    if emp_id:
+                        # Adiciona cada condicionante
+                        for cond in condicionantes:
+                            adicionar_condicionante(
+                                emp_id,
+                                cond["numero"],
+                                cond["descricao"],
+                                cond.get("data_vencimento")
+                            )
+                        
+                        # Limpa session state
+                        if "condicionantes_temp" in st.session_state:
+                            del st.session_state.condicionantes_temp
+                        
                         st.success(f"Empreendimento '{nome_empreendimento}' salvo com sucesso!")
                         st.balloons()
                     else:
@@ -1567,15 +1679,16 @@ def pagina_empreendimentos():
     st.title("Gerenciar Empreendimentos")
     st.markdown("---")
     
-    dados = carregar_dados()
+    empreendimentos = carregar_empreendimentos()
     
-    if not dados["empreendimentos"]:
+    if not empreendimentos:
         st.info("Nenhum empreendimento cadastrado ainda.")
         return
     
-    for emp in dados["empreendimentos"]:
-        total_cond = len(emp['condicionantes'])
-        completadas = sum(1 for c in emp['condicionantes'] if c.get('status') == 'completada')
+    for emp in empreendimentos:
+        conds = carregar_condicionantes(emp["id"])
+        total_cond = len(conds)
+        completadas = sum(1 for c in conds if c.get('status') == 'completada')
         
         with st.expander(f"🏢 {emp['nome']} ({completadas}/{total_cond} completas)", expanded=False):
             
@@ -1587,15 +1700,38 @@ def pagina_empreendimentos():
             </div>
             """, unsafe_allow_html=True)
             
-            if st.button("🗑️ Excluir Empreendimento", key=f"del_emp_{emp['id']}"):
-                if deletar_empreendimento(emp['id']):
-                    st.success("Empreendimento excluido!")
+            col_edit, col_del = st.columns(2)
+            
+            with col_edit:
+                if st.button("✏️ Editar Nome", key=f"edit_emp_{emp['id']}"):
+                    st.session_state[f"editing_emp_{emp['id']}"] = True
                     st.rerun()
+            
+            with col_del:
+                if st.button("🗑️ Excluir Empreendimento", key=f"del_emp_{emp['id']}"):
+                    if deletar_empreendimento(emp['id']):
+                        st.success("Empreendimento excluido!")
+                        st.rerun()
+            
+            # Formulario de edicao do empreendimento
+            if st.session_state.get(f"editing_emp_{emp['id']}", False):
+                novo_nome = st.text_input("Novo nome", value=emp['nome'], key=f"novo_nome_{emp['id']}")
+                col_save, col_cancel = st.columns(2)
+                with col_save:
+                    if st.button("💾 Salvar", key=f"save_emp_{emp['id']}", type="primary"):
+                        if atualizar_empreendimento(emp['id'], {"nome": novo_nome}):
+                            st.success("Nome atualizado!")
+                            st.session_state[f"editing_emp_{emp['id']}"] = False
+                            st.rerun()
+                with col_cancel:
+                    if st.button("❌ Cancelar", key=f"cancel_emp_{emp['id']}"):
+                        st.session_state[f"editing_emp_{emp['id']}"] = False
+                        st.rerun()
             
             st.markdown("---")
             st.markdown("**Condicionantes:**")
             
-            for cond in emp["condicionantes"]:
+            for cond in conds:
                 status = cond.get("status", "pendente")
                 is_completada = status == "completada"
                 
@@ -1619,25 +1755,26 @@ def pagina_empreendimentos():
                 
                 with col1:
                     if is_completada:
-                        if st.button("↩️ Desfazer", key=f"undo_{emp['id']}_{cond['id']}"):
-                            if desmarcar_condicionante_completa(emp['id'], cond['id']):
+                        if st.button("↩️ Desfazer", key=f"undo_{cond['id']}"):
+                            if desmarcar_condicionante_completa(cond['id']):
                                 st.rerun()
                     else:
-                        if st.button("✅ Completar", key=f"done_{emp['id']}_{cond['id']}"):
-                            if marcar_condicionante_completa(emp['id'], cond['id']):
+                        if st.button("✅ Completar", key=f"done_{cond['id']}"):
+                            if marcar_condicionante_completa(cond['id']):
                                 st.rerun()
                 
                 with col2:
-                    if st.button("✏️ Editar", key=f"edit_{emp['id']}_{cond['id']}"):
+                    if st.button("✏️ Editar", key=f"edit_{cond['id']}"):
                         st.session_state[f"editing_{cond['id']}"] = True
                         st.rerun()
                 
                 with col3:
-                    if st.button("🗑️ Excluir", key=f"del_{emp['id']}_{cond['id']}"):
-                        if deletar_condicionante(emp['id'], cond['id']):
+                    if st.button("🗑️ Excluir", key=f"del_{cond['id']}"):
+                        if deletar_condicionante(cond['id']):
                             st.success("Condicionante excluida!")
                             st.rerun()
                 
+                # Formulario de edicao da condicionante
                 if st.session_state.get(f"editing_{cond['id']}", False):
                     st.markdown("---")
                     st.markdown("**Editar Condicionante:**")
@@ -1658,17 +1795,13 @@ def pagina_empreendimentos():
                     
                     with col_save:
                         if st.button("💾 Salvar Alteracoes", key=f"save_{cond['id']}", type="primary"):
-                            cond_atualizada = {
-                                "id": cond['id'],
+                            dados_atualizados = {
                                 "numero": novo_numero,
                                 "descricao": nova_descricao,
-                                "data_vencimento": nova_data.strftime("%d/%m/%Y") if nova_data else None,
-                                "status": cond.get('status', 'pendente'),
-                                "data_cadastro": cond.get('data_cadastro', datetime.now().strftime("%d/%m/%Y %H:%M")),
-                                "data_conclusao": cond.get('data_conclusao')
+                                "data_vencimento": nova_data.strftime("%d/%m/%Y") if nova_data else None
                             }
                             
-                            if atualizar_condicionante(emp['id'], cond['id'], cond_atualizada):
+                            if atualizar_condicionante(cond['id'], dados_atualizados):
                                 st.success("Condicionante atualizada!")
                                 st.session_state[f"editing_{cond['id']}"] = False
                                 st.rerun()
@@ -1706,9 +1839,9 @@ def pagina_vencimentos():
         )
     
     with col2:
-        dados = carregar_dados()
-        empreendimentos = ["Todos"] + [e["nome"] for e in dados["empreendimentos"]]
-        filtro_emp = st.selectbox("Empreendimento", empreendimentos)
+        empreendimentos = carregar_empreendimentos()
+        emp_nomes = ["Todos"] + [e["nome"] for e in empreendimentos]
+        filtro_emp = st.selectbox("Empreendimento", emp_nomes)
     
     with col3:
         ordenacao = st.selectbox("Ordenar por", ["Dias restantes", "Empreendimento", "Numero"])
@@ -1776,7 +1909,7 @@ def pagina_vencimentos():
             
             with col1:
                 if st.button("✅ Completar", key=f"complete_venc_{cond['cond_id']}"):
-                    if marcar_condicionante_completa(cond['emp_id'], cond['cond_id']):
+                    if marcar_condicionante_completa(cond['cond_id']):
                         st.success("Condicionante completada!")
                         st.rerun()
             
@@ -1785,55 +1918,42 @@ def pagina_vencimentos():
                     st.session_state[f"editing_venc_{cond['cond_id']}"] = True
                     st.rerun()
             
+            # Formulario de edicao
             if st.session_state.get(f"editing_venc_{cond['cond_id']}", False):
                 st.markdown("---")
                 st.markdown("**Editar Condicionante:**")
                 
-                dados = carregar_dados()
-                cond_original = None
-                for emp in dados["empreendimentos"]:
-                    if emp["id"] == cond['emp_id']:
-                        for c in emp["condicionantes"]:
-                            if c["id"] == cond['cond_id']:
-                                cond_original = c
-                                break
+                novo_numero = st.text_input("Numero", value=cond['numero'], key=f"num_venc_{cond['cond_id']}")
+                nova_descricao = st.text_area("Descricao", value=cond['descricao'], key=f"desc_venc_{cond['cond_id']}")
                 
-                if cond_original:
-                    novo_numero = st.text_input("Numero", value=cond_original['numero'], key=f"num_venc_{cond['cond_id']}")
-                    nova_descricao = st.text_area("Descricao", value=cond_original['descricao'], key=f"desc_venc_{cond['cond_id']}")
-                    
-                    data_atual = None
-                    if cond_original.get('data_vencimento'):
-                        try:
-                            data_atual = datetime.strptime(cond_original['data_vencimento'], "%d/%m/%Y")
-                        except:
-                            pass
-                    
-                    nova_data = st.date_input("Data de Vencimento", value=data_atual, key=f"data_venc_{cond['cond_id']}")
-                    
-                    col_save, col_cancel = st.columns(2)
-                    
-                    with col_save:
-                        if st.button("💾 Salvar", key=f"save_venc_{cond['cond_id']}", type="primary"):
-                            cond_atualizada = {
-                                "id": cond_original['id'],
-                                "numero": novo_numero,
-                                "descricao": nova_descricao,
-                                "data_vencimento": nova_data.strftime("%d/%m/%Y") if nova_data else None,
-                                "status": cond_original.get('status', 'pendente'),
-                                "data_cadastro": cond_original.get('data_cadastro'),
-                                "data_conclusao": cond_original.get('data_conclusao')
-                            }
-                            
-                            if atualizar_condicionante(cond['emp_id'], cond['cond_id'], cond_atualizada):
-                                st.success("Condicionante atualizada!")
-                                st.session_state[f"editing_venc_{cond['cond_id']}"] = False
-                                st.rerun()
-                    
-                    with col_cancel:
-                        if st.button("❌ Cancelar", key=f"cancel_venc_{cond['cond_id']}"):
+                data_atual = None
+                if cond.get('data_vencimento'):
+                    try:
+                        data_atual = datetime.strptime(cond['data_vencimento'], "%d/%m/%Y")
+                    except:
+                        pass
+                
+                nova_data = st.date_input("Data de Vencimento", value=data_atual, key=f"data_venc_{cond['cond_id']}")
+                
+                col_save, col_cancel = st.columns(2)
+                
+                with col_save:
+                    if st.button("💾 Salvar", key=f"save_venc_{cond['cond_id']}", type="primary"):
+                        dados_atualizados = {
+                            "numero": novo_numero,
+                            "descricao": nova_descricao,
+                            "data_vencimento": nova_data.strftime("%d/%m/%Y") if nova_data else None
+                        }
+                        
+                        if atualizar_condicionante(cond['cond_id'], dados_atualizados):
+                            st.success("Condicionante atualizada!")
                             st.session_state[f"editing_venc_{cond['cond_id']}"] = False
                             st.rerun()
+                
+                with col_cancel:
+                    if st.button("❌ Cancelar", key=f"cancel_venc_{cond['cond_id']}"):
+                        st.session_state[f"editing_venc_{cond['cond_id']}"] = False
+                        st.rerun()
                 
                 st.markdown("---")
             
@@ -1854,25 +1974,24 @@ def pagina_notificacoes():
     col1, col2 = st.columns(2)
     
     with col1:
-        alerta_vencidas = st.checkbox("Condicionantes vencidas", value=config["alertas"].get("vencidas", True), key="chk_vencidas")
-        alerta_1d = st.checkbox("Vencimento em 1 dia", value=config["alertas"].get("dias_1", True), key="chk_1d")
-        alerta_7d = st.checkbox("Vencimento em 7 dias", value=config["alertas"].get("dias_7", True), key="chk_7d")
+        alerta_vencidas = st.checkbox("Condicionantes vencidas", value=config.get("alerta_vencidas", True), key="chk_vencidas")
+        alerta_1d = st.checkbox("Vencimento em 1 dia", value=config.get("alerta_dias_1", True), key="chk_1d")
+        alerta_7d = st.checkbox("Vencimento em 7 dias", value=config.get("alerta_dias_7", True), key="chk_7d")
     
     with col2:
-        alerta_15d = st.checkbox("Vencimento em 15 dias", value=config["alertas"].get("dias_15", True), key="chk_15d")
-        alerta_30d = st.checkbox("Vencimento em 30 dias", value=config["alertas"].get("dias_30", True), key="chk_30d")
+        alerta_15d = st.checkbox("Vencimento em 15 dias", value=config.get("alerta_dias_15", True), key="chk_15d")
+        alerta_30d = st.checkbox("Vencimento em 30 dias", value=config.get("alerta_dias_30", True), key="chk_30d")
     
     if st.button("Salvar Configuracoes de Alertas", key="btn_salvar_alertas"):
-        config["alertas"] = {
-            "vencidas": alerta_vencidas,
-            "dias_1": alerta_1d,
-            "dias_7": alerta_7d,
-            "dias_15": alerta_15d,
-            "dias_30": alerta_30d
-        }
-        if salvar_config(config):
-            st.success("Configuracoes de alertas salvas!")
-            st.rerun()
+        salvar_config({
+            "alerta_vencidas": alerta_vencidas,
+            "alerta_dias_1": alerta_1d,
+            "alerta_dias_7": alerta_7d,
+            "alerta_dias_15": alerta_15d,
+            "alerta_dias_30": alerta_30d
+        })
+        st.success("Configuracoes de alertas salvas!")
+        st.rerun()
     
     st.markdown("---")
     
@@ -1898,16 +2017,16 @@ def pagina_notificacoes():
     email_destinatario = st.text_input("Email destinatario", value=config.get("email_destinatario", ""), key="txt_email_dest")
     
     if st.button("Salvar Configuracoes de Email", key="btn_salvar_email"):
-        config["email_ativo"] = email_ativo
-        config["email_remetente"] = email_remetente
-        config["email_senha"] = email_senha
-        config["email_destinatario"] = email_destinatario
-        config["smtp_servidor"] = smtp_servidor
-        config["smtp_porta"] = smtp_porta
-        
-        if salvar_config(config):
-            st.success("Configuracoes de email salvas!")
-            st.rerun()
+        salvar_config({
+            "email_ativo": email_ativo,
+            "email_remetente": email_remetente,
+            "email_senha": email_senha,
+            "email_destinatario": email_destinatario,
+            "smtp_servidor": smtp_servidor,
+            "smtp_porta": int(smtp_porta)
+        })
+        st.success("Configuracoes de email salvas!")
+        st.rerun()
     
     st.markdown("---")
     
@@ -1922,11 +2041,12 @@ def pagina_notificacoes():
     st.info(f"O sistema enviara um relatorio completo por email a cada **{intervalo_dias} dia(s)** quando voce acessar o dashboard.")
     
     if st.button("Salvar Configuracoes de Envio Automatico", key="btn_salvar_auto"):
-        config["envio_automatico"] = envio_automatico
-        config["intervalo_dias"] = intervalo_dias
-        if salvar_config(config):
-            st.success("Configuracoes de envio automatico salvas!")
-            st.rerun()
+        salvar_config({
+            "envio_automatico": envio_automatico,
+            "intervalo_dias": intervalo_dias
+        })
+        st.success("Configuracoes de envio automatico salvas!")
+        st.rerun()
     
     # Status do envio automatico
     st.markdown("#### Status do Envio Automatico")
@@ -2043,11 +2163,11 @@ def pagina_notificacoes():
     if config.get("ultimo_envio_automatico"):
         st.write(f"**Ultimo envio automatico:** {config['ultimo_envio_automatico']}")
     
-    historico = config.get("historico_notificacoes", [])
+    historico = carregar_historico_notificacoes()
     
     if historico:
         dados_historico = []
-        for h in list(reversed(historico[-10:])):
+        for h in historico:
             tipo = h.get("tipo", "manual")
             tipo_formatado = {
                 "automatico": "🤖 AUTOMATICO",
@@ -2117,6 +2237,7 @@ def main():
     </div>
     """, unsafe_allow_html=True)
     
+    # Status do envio automatico na sidebar
     config = carregar_config()
     if config.get("email_ativo") and config.get("envio_automatico"):
         ultimo = config.get("ultimo_envio_automatico", "Nunca")
@@ -2131,7 +2252,7 @@ def main():
     st.sidebar.markdown("""
     <div style="text-align: center; padding: 10px;">
         <p style="color: rgba(255,255,255,0.8); font-size: 12px; margin: 0;">
-            Sistema de Controle de<br>Condicionantes Ambientais<br><strong>v3.5</strong>
+            Sistema de Controle de<br>Condicionantes Ambientais<br><strong>v4.0</strong>
         </p>
     </div>
     """, unsafe_allow_html=True)
